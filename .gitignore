@@ -8,3 +8,16 @@ env/
 # PyCharm
 .idea/
 .pycharm*
+
+# Python cache files
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+
+# Scan results CSV
+scan_results_*.csv
+
+# OS generated files
+.DS_Store
+Thumbs.db

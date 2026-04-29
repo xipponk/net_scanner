@@ -1,29 +1,291 @@
+#!/usr/bin/env python3
 # src/main.py
+# Network Scanner with OS Detection, Mock Mode, and CSV Export
 
-from scapy.all import ARP, Ether, srp
+import sys
+import csv
+import random
+import ipaddress
+from datetime import datetime
+from scapy.all import ARP, Ether, srp, IP, ICMP, sr1
 
-def scan(ip):
-    arp = ARP(pdst=ip)
+
+# ──────────────────────────────────────────────
+# OS Detection: Guess OS from TTL value
+# ──────────────────────────────────────────────
+
+def detect_os(ttl):
+    """
+    Guess the operating system based on the initial TTL value.
+    Common default TTL values:
+      - 32     : Some embedded devices / older systems
+      - 64     : Linux, macOS, FreeBSD, Android
+      - 128    : Windows family
+      - 255    : Cisco IOS, Solaris, AIX
+    """
+    if ttl is None:
+        return "Unknown"
+
+    if ttl <= 32:
+        return "Embedded Device / Old System (TTL ≤ 32)"
+    elif ttl <= 64:
+        return "Linux / macOS / Unix (TTL ~64)"
+    elif ttl <= 128:
+        return "Windows (TTL ~128)"
+    elif ttl <= 255:
+        return "Cisco / Solaris (TTL ~255)"
+    else:
+        return "Unknown"
+
+
+# ──────────────────────────────────────────────
+# IP / CIDR Validation
+# ──────────────────────────────────────────────
+
+def validate_ip_range(ip_range):
+    """
+    Validate that the input is a proper IP/CIDR notation (e.g. 192.168.1.0/24).
+    Requires the CIDR suffix (e.g. /24). Returns True if valid, False otherwise.
+    """
+    if "/" not in ip_range:
+        return False
+    try:
+        ipaddress.ip_network(ip_range, strict=False)
+        return True
+    except ValueError:
+        return False
+
+
+# ──────────────────────────────────────────────
+# Real Network Scan (uses Scapy)
+# ──────────────────────────────────────────────
+
+def scan_real(ip_range):
+    """
+    Perform a real ARP scan on the given IP range.
+    Returns a list of dicts with: ip, mac, ttl, os
+    """
+    # ARP discovery
+    arp = ARP(pdst=ip_range)
     ether = Ether(dst="ff:ff:ff:ff:ff:ff")
-    packet = ether/arp
-    result = srp(packet, timeout=2, verbose=0)[0]
+    packet = ether / arp
+    result = srp(packet, timeout=3, verbose=0)[0]
 
     clients_list = []
     for sent, received in result:
-        client_dict = {"ip": received.psrc, "mac": received.hwsrc}
+        ip_addr = received.psrc
+        mac_addr = received.hwsrc
+
+        # Send ICMP Echo Request to get TTL for OS detection
+        ttl = None
+        os_guess = "Unknown"
+        try:
+            icmp_packet = IP(dst=ip_addr) / ICMP()
+            ping_response = sr1(icmp_packet, timeout=2, verbose=0)
+            if ping_response:
+                ttl = ping_response.ttl
+                os_guess = detect_os(ttl)
+        except Exception:
+            # If ICMP fails (e.g. host blocks ping), fall back to MAC-based guess
+            os_guess = "Unknown (ICMP blocked)"
+
+        client_dict = {
+            "ip": ip_addr,
+            "mac": mac_addr,
+            "ttl": ttl,
+            "os": os_guess
+        }
         clients_list.append(client_dict)
-    
+
     return clients_list
 
+
+# ──────────────────────────────────────────────
+# Mock (Test) Scan — returns simulated data
+# ──────────────────────────────────────────────
+
+def scan_mock(ip_range):
+    """
+    Generate simulated scan results for testing purposes.
+    Returns a list of dicts with: ip, mac, ttl, os
+    """
+    # Generate a few fake hosts with realistic-looking data
+    fake_oui = [
+        "00:1A:2B",  # Cisco
+        "00:1B:44",  # Dell
+        "00:23:5E",  # Intel
+        "3C:5A:B4",  # Intel
+        "B8:27:EB",  # Raspberry Pi
+        "00:50:56",  # VMware
+        "08:00:27",  # VirtualBox
+        "FC:AA:14",  # Google
+    ]
+
+    fake_ttls = [64, 64, 128, 64, 255, 128, 64, 64]
+    fake_os_list = [
+        "Linux / macOS / Unix (TTL ~64)",
+        "Linux / macOS / Unix (TTL ~64)",
+        "Windows (TTL ~128)",
+        "Linux / macOS / Unix (TTL ~64)",
+        "Cisco / Solaris (TTL ~255)",
+        "Windows (TTL ~128)",
+        "Linux / macOS / Unix (TTL ~64)",
+        "Linux / macOS / Unix (TTL ~64)",
+    ]
+    fake_ips = [
+        "192.168.1.1",
+        "192.168.1.10",
+        "192.168.1.20",
+        "192.168.1.50",
+        "192.168.1.100",
+        "192.168.1.105",
+        "192.168.1.150",
+        "192.168.1.200",
+    ]
+
+    clients_list = []
+    for i in range(min(len(fake_ips), len(fake_oui))):
+        client_dict = {
+            "ip": fake_ips[i],
+            "mac": fake_oui[i] + f":{random.randint(0x00, 0xFF):02X}:{random.randint(0x00, 0xFF):02X}:{random.randint(0x00, 0xFF):02X}",
+            "ttl": fake_ttls[i],
+            "os": fake_os_list[i],
+        }
+        clients_list.append(client_dict)
+
+    return clients_list
+
+
+# ──────────────────────────────────────────────
+# Display Results
+# ──────────────────────────────────────────────
+
 def display_result(results):
-    print("IP\t\tMAC Address\n-----------------------------------------")
+    """Print scan results as a formatted table."""
+    if not results:
+        print("\n[!] No hosts found.")
+        return
+
+    print("\n" + "=" * 78)
+    print(f"{'IP Address':<18} {'MAC Address':<20} {'TTL':<8} {'OS Guess':<30}")
+    print("=" * 78)
     for client in results:
-        print("{}\t{}".format(client["ip"], client["mac"]))
+        ttl_str = str(client["ttl"]) if client["ttl"] else "N/A"
+        print(f"{client['ip']:<18} {client['mac']:<20} {ttl_str:<8} {client['os']:<30}")
+    print("=" * 78)
+    print(f"\n[+] Total hosts found: {len(results)}")
+
+
+# ──────────────────────────────────────────────
+# CSV Export
+# ──────────────────────────────────────────────
+
+def save_to_csv(results, filename=None):
+    """Save scan results to a CSV file."""
+    if not results:
+        print("[!] No results to save.")
+        return
+
+    if filename is None:
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        filename = f"scan_results_{timestamp}.csv"
+
+    try:
+        with open(filename, mode="w", newline="") as csvfile:
+            fieldnames = ["ip", "mac", "ttl", "os"]
+            writer = csv.DictWriter(csvfile, fieldnames=fieldnames)
+            writer.writeheader()
+            writer.writerows(results)
+        print(f"[+] Results saved to: {filename}")
+    except IOError as e:
+        print(f"[!] Error writing CSV file: {e}")
+
+
+# ──────────────────────────────────────────────
+# User Input Helpers
+# ──────────────────────────────────────────────
+
+def get_ip_range_from_user():
+    """Prompt user for IP range and validate it."""
+    while True:
+        ip_range = input("\n[?] Enter IP range to scan (e.g. 192.168.1.0/24): ").strip()
+        if not ip_range:
+            print("[!] IP range cannot be empty. Please try again.")
+            continue
+        if validate_ip_range(ip_range):
+            return ip_range
+        else:
+            print("[!] Invalid IP range format. Use CIDR notation (e.g. 192.168.1.0/24).")
+
+
+def get_mode_from_user():
+    """Let user choose between real scan and mock/test mode."""
+    print("\n[?] Select scan mode:")
+    print("    1. Real network scan (requires root/admin)")
+    print("    2. Mock test mode (simulated data, no network required)")
+    while True:
+        choice = input("    Enter choice (1 or 2): ").strip()
+        if choice == "1":
+            return "real"
+        elif choice == "2":
+            return "mock"
+        else:
+            print("[!] Invalid choice. Please enter 1 or 2.")
+
+
+def ask_save_csv():
+    """Ask user if they want to save results to CSV."""
+    choice = input("\n[?] Save results to CSV file? (y/N): ").strip().lower()
+    return choice in ("y", "yes")
+
+
+# ──────────────────────────────────────────────
+# Main Entry Point
+# ──────────────────────────────────────────────
 
 def main():
-    target_ip = "192.168.1.1/24"  # Example IP range
-    scanned_hosts = scan(target_ip)
-    display_result(scanned_hosts)
+    print("=" * 50)
+    print("     Network Scanner v2.0")
+    print("     ARP Scan + OS Detection")
+    print("=" * 50)
+
+    try:
+        # Step 1: Choose mode
+        mode = get_mode_from_user()
+
+        # Step 2: Get IP range
+        target_ip = get_ip_range_from_user()
+
+        # Step 3: Perform scan
+        print(f"\n[*] Scanning {target_ip} ...")
+        if mode == "real":
+            try:
+                results = scan_real(target_ip)
+            except PermissionError:
+                print("[!] Permission denied. Scapy requires root/admin privileges.")
+                print("    Try running with: sudo python src/main.py")
+                sys.exit(1)
+            except Exception as e:
+                print(f"[!] Scan failed: {e}")
+                sys.exit(1)
+        else:
+            results = scan_mock(target_ip)
+            print("[*] Using mock mode (simulated data).")
+
+        # Step 4: Display results
+        display_result(results)
+
+        # Step 5: Ask to save CSV
+        if results and ask_save_csv():
+            save_to_csv(results)
+
+    except KeyboardInterrupt:
+        print("\n[!] Scan cancelled by user.")
+        sys.exit(0)
+    except Exception as e:
+        print(f"\n[!] Unexpected error: {e}")
+        sys.exit(1)
+
 
 if __name__ == "__main__":
     main()
